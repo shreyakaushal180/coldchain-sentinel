@@ -1,8 +1,14 @@
 
+
 import logging
 
-from fastapi import FastAPI, HTTPException, status
+from fastapi import Depends, FastAPI, HTTPException, status
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
+from services.ingestion_service.app.database import get_db
+from services.ingestion_service.app.models import SensorEventRecord
 from shared.schemas.sensor_event import SensorEvent
 
 logging.basicConfig(
@@ -14,47 +20,67 @@ logger = logging.getLogger("coldchain.ingestion")
 
 app = FastAPI(
     title="ColdChain Sentinel - Ingestion Service",
-    description="Receives and validates cold-chain sensor events.",
+    description="Receives and stores cold-chain sensor events.",
     version="0.1.0",
 )
 
-# Temporary in-memory deduplication.
-# Replace with Redis/database storage in production.
-processed_event_ids: set[str] = set()
-
 
 @app.get("/health")
-def health_check():
-    return {"status": "healthy"}
+def health_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "healthy", "database": "connected"}
+    except Exception:
+        logger.exception("Database health check failed")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Database unavailable",
+        )
 
 
 @app.post("/events", status_code=status.HTTP_202_ACCEPTED)
-def ingest_event(event: SensorEvent):
-    event_id = str(event.event_id)
+def ingest_event(
+    event: SensorEvent,
+    db: Session = Depends(get_db),
+):
+    record = SensorEventRecord(
+        event_id=str(event.event_id),
+        shipment_id=event.shipment_id,
+        device_id=event.device_id,
+        timestamp=event.timestamp,
+        temperature=event.temperature,
+        humidity=event.humidity,
+        latitude=event.latitude,
+        longitude=event.longitude,
+        door_open=event.door_open,
+        cooling_status=event.cooling_status,
+    )
 
-    if event_id in processed_event_ids:
+    db.add(record)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
         logger.warning(
             "Duplicate event rejected | event_id=%s",
-            event_id,
+            event.event_id,
         )
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Duplicate sensor event",
         )
 
-    processed_event_ids.add(event_id)
-
     logger.info(
-        "Sensor event received | event_id=%s | shipment_id=%s | device_id=%s | temperature=%s",
-        event_id,
+        "Sensor event stored | event_id=%s | shipment_id=%s | temperature=%s",
+        event.event_id,
         event.shipment_id,
-        event.device_id,
         event.temperature,
     )
 
     return {
-        "message": "Sensor event received successfully",
-        "event_id": event_id,
+        "message": "Sensor event stored successfully",
+        "event_id": str(event.event_id),
         "shipment_id": event.shipment_id,
         "temperature": event.temperature,
         "cooling_status": event.cooling_status,
